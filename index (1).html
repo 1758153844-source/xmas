@@ -1,0 +1,869 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>小欣天天开心</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #000; overflow: hidden; }
+  body { position: fixed; inset: 0; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  #err { position: fixed; inset: 0 0 auto 0; padding: 10px; font: 12px/1.5 monospace;
+         color: #ffd; background: rgba(0,0,0,.88); white-space: pre-wrap; display: none; z-index: 99; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="err"></div>
+<script>
+(function () {
+  'use strict';
+
+  /* ============================================================
+     小欣天天开心 · 星光圣诞树
+     全部粒子（树 / 地面光环 / 星点 / 爱心 / 文字）都用 WebGL 光点绘制，
+     全设备像素分辨率渲染，再做两级高斯泛光。
+     ============================================================ */
+
+  var TAU = Math.PI * 2;
+  var CAM_DIST = 13;
+  var CAM_HEIGHT = 6.0;
+  var PITCH = -0.25;
+  var TREE_HEIGHT = 12.0;
+  var TREE_POINTS = 88000;
+  var GREETING = '小欣天天开心';
+  var FONT_STACK = '"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC","Source Han Sans SC","WenQuanYi Micro Hei",sans-serif';
+
+  var DBG = /[?&]dbg/.test(location.search);
+  var ONLY_TEXT = /only=text/.test(location.search);
+  var canvas = document.getElementById('gl');
+  var errBox = document.getElementById('err');
+  var GL_ERR = '';
+  function fatal(msg) {
+    GL_ERR += msg + '\n';
+    errBox.style.display = 'block';
+    errBox.textContent = GL_ERR;
+  }
+
+  var gl = canvas.getContext('webgl', {
+    alpha: false, antialias: false, depth: false, stencil: false,
+    premultipliedAlpha: false, powerPreference: 'high-performance',
+    preserveDrawingBuffer: false
+  });
+  if (!gl) { fatal('WebGL 不可用'); return; }
+
+  /* HDR：半浮点渲染目标，做出真正的动态范围与柔和高光 */
+  var extHalf = gl.getExtension('OES_texture_half_float');
+  var extHalfCB = gl.getExtension('EXT_color_buffer_half_float');
+  var HDR_OK = !!(extHalf && extHalfCB);
+  var HALF = HDR_OK ? extHalf.HALF_FLOAT_OES : gl.UNSIGNED_BYTE;
+
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function rnd(a, b) { return a + Math.random() * (b - a); }
+  function gauss() {
+    var u = 0, v = 0;
+    while (u === 0) u = Math.random();
+    while (v === 0) v = Math.random();
+    return Math.sqrt(-2 * Math.log(u)) * Math.cos(TAU * v);
+  }
+
+  /* ===================== 着色器 ===================== */
+  function compile(type, src) {
+    var s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      fatal('shader error: ' + gl.getShaderInfoLog(s));
+      return null;
+    }
+    return s;
+  }
+
+  function Program(vsSrc, fsSrc, attrs) {
+    var p = gl.createProgram();
+    var vs = compile(gl.VERTEX_SHADER, vsSrc);
+    var fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) return null;
+    gl.attachShader(p, vs);
+    gl.attachShader(p, fs);
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      fatal('link error: ' + gl.getProgramInfoLog(p));
+      return null;
+    }
+    p.a = {};
+    for (var i = 0; i < attrs.length; i++) {
+      p.a[attrs[i]] = gl.getAttribLocation(p, attrs[i]);
+    }
+    p.u = {};
+    return p;
+  }
+
+  function uni(p, name) {
+    if (!(name in p.u)) p.u[name] = gl.getUniformLocation(p, name);
+    return p.u[name];
+  }
+
+  /* ---------- 光点（3D 场景） ---------- */
+  var VS_POINT = [
+    'precision highp float;',
+    'attribute vec3 aPos;',
+    'attribute vec3 aColor;',
+    'attribute float aSize;',
+    'attribute float aPhase;',
+    'uniform mat3 uRot;',
+    'uniform float uCamDist, uCamHeight, uKx, uKy, uDpr, uTime;',
+    'varying vec3 vColor;',
+    'void main() {',
+    '  vec3 p = uRot * aPos;',
+    '  float zp = max(p.z + uCamDist, 0.45);',
+    '  gl_Position = vec4(uKx * p.x, uKy * (p.y - uCamHeight), 0.0, zp);',
+    '  gl_PointSize = clamp(aSize * (uCamDist / zp) * uDpr, 1.0, 48.0);',
+    '  float tw = 0.80 + 0.20 * sin(uTime * 2.3 + aPhase * 6.2831);',
+    '  vColor = aColor * tw;',
+    '}'
+  ].join('\n');
+
+  /* ---------- 光点（屏幕空间：文字尘埃） ---------- */
+  var VS_TEXT = [
+    'precision highp float;',
+    'attribute vec2 aTarget;',
+    'attribute vec2 aStart;',
+    'attribute vec2 aRand;',
+    'attribute vec3 aColor;',
+    'attribute float aSize;',
+    'uniform float uTime, uAssemble, uW, uH, uDpr;',
+    'uniform vec2 uPar;',
+    'varying vec3 vColor;',
+    'void main() {',
+    '  float dur = 1.15 + aRand.y * 0.65;',
+    '  float t = clamp((uTime - uAssemble - aRand.x) / dur, 0.0, 1.0);',
+    '  float e = 1.0 - pow(1.0 - t, 3.0);',
+    '  vec2 pos = mix(aStart, aTarget, e);',
+    '  float wob = 0.10 + 0.16 * e;',
+    '  pos += vec2(sin(uTime * 1.35 + aRand.y * 11.0), cos(uTime * 1.05 + aRand.y * 8.0)) * wob;',
+    '  pos += uPar * (0.15 + 0.85 * e);',
+    '  gl_Position = vec4(pos.x / uW * 2.0 - 1.0, 1.0 - pos.y / uH * 2.0, 0.0, 1.0);',
+    '  float tw = 0.90 + 0.10 * sin(uTime * 1.9 + aRand.y * 19.0);',
+    '  vColor = aColor * tw * (0.25 + 0.75 * e);',
+    '  gl_PointSize = clamp(aSize * uDpr * (0.55 + 0.45 * e), 1.0, 24.0);',
+    '}'
+  ].join('\n');
+
+  var FS_DOT = [
+    'precision mediump float;',
+    'varying vec3 vColor;',
+    'uniform float uCore;',
+    'void main() {',
+    '  vec2 d = gl_PointCoord - 0.5;',
+    '  float r2 = dot(d, d) * 4.0;',
+    '  float a = 1.0 - smoothstep(uCore, 1.0, r2);',
+    '  if (a <= 0.002) discard;',
+    '  gl_FragColor = vec4(vColor * a, 1.0);',
+    '}'
+  ].join('\n');
+
+  /* ---------- 柔光片（雪花 / 指尖星光） ---------- */
+  var VS_QUAD = [
+    'attribute vec2 aPos;',
+    'attribute vec2 aUv;',
+    'attribute vec3 aColor;',
+    'varying vec2 vUv;',
+    'varying vec3 vColor;',
+    'void main() {',
+    '  vUv = aUv; vColor = aColor;',
+    '  gl_Position = vec4(aPos, 0.0, 1.0);',
+    '}'
+  ].join('\n');
+
+  var FS_SOFT = [
+    'precision mediump float;',
+    'varying vec2 vUv;',
+    'varying vec3 vColor;',
+    'void main() {',
+    '  vec2 d = vUv - 0.5;',
+    '  float r2 = dot(d, d) * 4.0;',
+    '  float a = pow(max(0.0, 1.0 - r2), 2.2);',
+    '  if (a <= 0.002) discard;',
+    '  gl_FragColor = vec4(vColor * a, 1.0);',
+    '}'
+  ].join('\n');
+
+  /* ---------- 泛光 / 合成 ---------- */
+  var VS_FULL = [
+    'attribute vec2 aPos;',
+    'varying vec2 vUv;',
+    'void main() {',
+    '  vUv = aPos * 0.5 + 0.5;',
+    '  gl_Position = vec4(aPos, 0.0, 1.0);',
+    '}'
+  ].join('\n');
+
+  var FS_BRIGHT = [
+    'precision mediump float;',
+    'varying vec2 vUv;',
+    'uniform sampler2D uTex;',
+    'uniform float uThresh;',
+    'uniform float uExp;',
+    'void main() {',
+    '  vec3 c = texture2D(uTex, vUv).rgb;',
+    '  vec3 m = 1.0 - exp(-c * uExp);',
+    '  float l = max(m.r, max(m.g, m.b));',
+    '  float w = uThresh < 0.0 ? 1.0 : smoothstep(uThresh, uThresh + 0.28, l);',
+    '  gl_FragColor = vec4(m * w, 1.0);',
+    '}'
+  ].join('\n');
+
+  var FS_BLUR = [
+    'precision mediump float;',
+    'varying vec2 vUv;',
+    'uniform sampler2D uTex;',
+    'uniform vec2 uDir;',
+    'void main() {',
+    '  vec3 s = texture2D(uTex, vUv).rgb * 0.2270270270;',
+    '  s += texture2D(uTex, vUv + uDir * 0.85).rgb * 0.3162162162;',
+    '  s += texture2D(uTex, vUv - uDir * 0.85).rgb * 0.3162162162;',
+    '  s += texture2D(uTex, vUv + uDir * 1.95).rgb * 0.0702702703;',
+    '  s += texture2D(uTex, vUv - uDir * 1.95).rgb * 0.0702702703;',
+    '  gl_FragColor = vec4(s, 1.0);',
+    '}'
+  ].join('\n');
+
+  var FS_COMPOSITE = [
+    'precision mediump float;',
+    'varying vec2 vUv;',
+    'uniform sampler2D uScene, uBloom1;',
+    'uniform vec2 uRes;',
+    'uniform float uExp;',
+    'void main() {',
+    '  vec3 raw = texture2D(uScene, vUv).rgb;',
+    '  vec3 scene = 1.0 - exp(-raw * uExp);',
+    '  vec3 b = texture2D(uBloom1, vUv).rgb * 1.05;',
+    '  vec2 p = (vUv - 0.5) * vec2(uRes.x / uRes.y, 1.0);',
+    '  float d = length(p * vec2(0.82, 1.0));',
+    '  vec3 bg = mix(vec3(0.028, 0.040, 0.115), vec3(0.0), smoothstep(0.0, 0.95, d));',
+    '  vec3 col = bg + scene + b;',
+    '  col *= 1.0 - 0.42 * smoothstep(0.62, 1.30, d);',
+    '  gl_FragColor = vec4(col, 1.0);',
+    '}'
+  ].join('\n');
+
+  var progPoint = Program(VS_POINT, FS_DOT, ['aPos', 'aColor', 'aSize', 'aPhase']);
+  var progText = Program(VS_TEXT, FS_DOT, ['aTarget', 'aStart', 'aRand', 'aColor', 'aSize']);
+  var progQuad = Program(VS_QUAD, FS_SOFT, ['aPos', 'aUv', 'aColor']);
+  var progBright = Program(VS_FULL, FS_BRIGHT, ['aPos']);
+  var progBlur = Program(VS_FULL, FS_BLUR, ['aPos']);
+  var progComp = Program(VS_FULL, FS_COMPOSITE, ['aPos']);
+  if (!progPoint || !progText || !progQuad || !progBright || !progBlur || !progComp) return;
+
+  /* ===================== 渲染目标 ===================== */
+  function makeTarget(w, h, hdr) {
+    var type = (hdr && HDR_OK) ? HALF : gl.UNSIGNED_BYTE;
+    var filt = (hdr && HDR_OK) ? gl.NEAREST : gl.LINEAR;
+    var tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, type, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filt);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filt);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    var fb = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return { tex: tex, fb: fb, w: w, h: h };
+  }
+
+  function disposeTarget(t) {
+    if (!t) return;
+    gl.deleteTexture(t.tex);
+    gl.deleteFramebuffer(t.fb);
+  }
+
+  var TScene = null, TB2 = null, TB2B = null;
+
+  /* 全屏四边形 */
+  var quadBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+    -1, -1, 0, 0, 1, -1, 1, 0, -1, 1, 0, 1,
+    -1, 1, 0, 1, 1, -1, 1, 0, 1, 1, 1, 1
+  ]), gl.STATIC_DRAW);
+
+  /* ===================== 场景数据 ===================== */
+  var W = 0, H = 0, DPR = 1, BASE_F = 560;
+  var pointBuf = null, pointCount = 0;
+  var textBuf = null, textCount = 0;
+  var quadVerts = new Float32Array(4000 * 42);
+  var quadBufDyn = gl.createBuffer();
+
+  /* ---------- 生成 3D 光点 ---------- */
+  function buildPoints() {
+    var area = clamp((W * H) / (1600 * 900), 0.16, 1);
+    var k = Math.pow(area, 0.65);
+
+    var nTree = Math.round(TREE_POINTS * k);
+    var nGround = Math.round(1900 * k);
+    var nStar = Math.round(1300 * k);
+    var nHeart = Math.round(1800 * Math.max(0.7, k));
+    var total = nTree + nGround + nStar + nHeart;
+
+    var arr = new Float32Array(total * 8);
+    var idx = 0;
+    var gain = 1;
+
+    function add(x, y, z, r, g, b, size) {
+      var o = idx * 8;
+      arr[o] = x; arr[o + 1] = y; arr[o + 2] = z;
+      arr[o + 3] = r * gain / 255;
+      arr[o + 4] = g * gain / 255;
+      arr[o + 5] = b * gain / 255;
+      arr[o + 6] = size;
+      arr[o + 7] = Math.random();
+      idx++;
+    }
+
+    var i, u, h, y, baseR, wave, t, ang, r, x, z, mid, g, b, R, G, B;
+
+    /* --- 圣诞树：螺旋灯带 --- */
+    var spiralN = Math.floor(nTree * 0.58);
+    gain = 0.40;
+    for (i = 0; i < spiralN; i++) {
+      u = Math.random();
+      h = Math.pow(u, 1.6);
+      y = TREE_HEIGHT * h + 0.2;
+
+      baseR = Math.pow(1 - h, 1.1) * 3.2;
+      wave = Math.max(0, Math.sin((h * 5.8 + 0.15) * TAU));
+      baseR *= 1 + 0.65 * wave;
+
+      t = u * 9 * TAU;
+      ang = t + rnd(-0.22, 0.22);
+      r = baseR * rnd(0.85, 1.08);
+      x = Math.cos(ang) * r;
+      z = Math.sin(ang) * r;
+
+      mid = 1 - Math.abs(h - 0.55) * 1.5;
+      if (mid < 0.15) mid = 0.15;
+      g = 155 + 90 * mid;
+      b = 185 + 70 * mid;
+
+      R = 255;
+      G = Math.min(255, g + rnd(-15, 20));
+      B = Math.min(255, b + rnd(-15, 35));
+      if (Math.random() < 0.08) { R = 255; G = 255 - Math.random() * 35; B = 230 + Math.random() * 25; }
+      add(x, y, z, R, G, B, 1.22);
+    }
+
+    /* --- 圣诞树：填充枝叶 --- */
+    var fillN = nTree - spiralN;
+    gain = 0.68;
+    for (i = 0; i < fillN; i++) {
+      h = Math.pow(Math.random(), 1.9);
+      y = TREE_HEIGHT * h + 0.2 + rnd(-0.08, 0.08);
+
+      baseR = Math.pow(1 - h, 1.1) * 4.3;
+      wave = Math.max(0, Math.sin((h * 5.8 + 0.15) * TAU));
+      baseR *= 1 + 0.65 * wave;
+
+      r = baseR * Math.sqrt(Math.random());
+      ang = Math.random() * TAU;
+      x = Math.cos(ang) * r + rnd(-0.08, 0.08);
+      z = Math.sin(ang) * r + rnd(-0.08, 0.08);
+
+      add(x, y, z, 255, rnd(168, 228), rnd(192, 252), 1.12);
+    }
+
+    /* --- 地面光环 --- */
+    gain = 0.15;
+    var rings = [3.7, 5.0, 6.3, 7.6];
+    for (i = 0; i < nGround; i++) {
+      var ring = rings[(Math.random() * rings.length) | 0];
+      r = gauss() * 0.3 + ring;
+      var th = Math.random() * TAU;
+      x = Math.cos(th) * r;
+      z = Math.sin(th) * r;
+      var c = Math.random() < 0.15 ? Math.round(rnd(235, 255)) : Math.round(rnd(195, 238));
+      add(x, -0.25, z, c, c, 255, 1.10);
+    }
+
+    /* --- 空中星点 --- */
+    gain = 0.68;
+    for (i = 0; i < nStar; i++) {
+      x = rnd(-18, 18);
+      z = rnd(-18, 18);
+      y = rnd(3, 18);
+      var cc = Math.round(rnd(215, 255));
+      add(x, y, z, cc, cc, 255, 1.45);
+    }
+
+    /* --- 树顶爱心 --- */
+    gain = 0.92;
+    var sc = 1.05, topY = TREE_HEIGHT + 0.05, guard = 0, made = 0;
+    while (made < nHeart && guard < nHeart * 60) {
+      guard++;
+      x = rnd(-1.3, 1.3);
+      y = rnd(-1.4, 1.4);
+      var f = Math.pow(x * x + y * y - 1, 3) - x * x * (y * y * y);
+      if (f <= 0) {
+        var wx = x * sc * 0.8;
+        var wy = topY + (y + 1) * sc * 0.5;
+        var wz = rnd(-0.18, 0.18);
+        var dist = Math.hypot(x, y);
+        var fac = Math.max(0.35, 1.15 - 0.5 * dist);
+        add(wx, wy, wz, 255,
+            clamp(130 * fac + 80, 120, 255),
+            clamp(190 * fac + 70, 120, 255), 1.35);
+        made++;
+      }
+    }
+
+    if (!pointBuf) pointBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, pointBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, arr.subarray(0, idx * 8), gl.STATIC_DRAW);
+    pointCount = idx;
+  }
+
+  /* ---------- 文字：从字形采样成光尘 ---------- */
+  function buildText() {
+    var portrait = H > W;
+    var fs = clamp(Math.min(W * (portrait ? 0.121 : 0.104), H * 0.096), 20, 150);
+    var SS = Math.max(1, Math.min(DPR, 3));      // 采样倍率：跟设备像素对齐
+    var cw = Math.max(8, Math.round(W * SS));
+    var ch = Math.max(8, Math.round(H * SS));
+
+    var off = document.createElement('canvas');
+    off.width = cw;
+    off.height = ch;
+    var c = off.getContext('2d');
+    // 保持画布透明：alpha 就是字形覆盖率
+    c.font = '700 ' + (fs * SS).toFixed(1) + 'px ' + FONT_STACK;
+    c.textAlign = 'center';
+    c.textBaseline = 'middle';
+    if ('letterSpacing' in c) c.letterSpacing = (fs * SS * 0.04).toFixed(1) + 'px';
+    c.fillStyle = '#fff';
+    c.fillText(GREETING, cw * 0.5, ch * 0.845);
+
+    var img = c.getImageData(0, 0, cw, ch).data;
+    var ox = [], oy = [], oa = [];
+    for (var y = 0; y < ch; y++) {
+      var row = y * cw * 4;
+      for (var x = 0; x < cw; x++) {
+        var al = img[row + x * 4 + 3];
+        if (al > 16) { ox.push(x); oy.push(y); oa.push(al / 255); }
+      }
+    }
+
+    var glyphN = ox.length;
+    if (glyphN < 60) { textCount = 0; return; }
+
+    // 逐字形像素铺点（不再随机重采样），笔画才会连续、边缘才清晰
+    var perPx = 2;
+    var per = glyphN * perPx;
+    var arr = new Float32Array(per * 10);
+    var o = 0;
+    var cx = W * 0.5, cy = H * 0.845;
+
+    for (var gi = 0; gi < glyphN; gi++) {
+      var cov = oa[gi];
+      // 边缘像素按覆盖率随机落点 —— 相当于给粒子文字做抗锯齿
+      if (cov < 0.98 && Math.random() > cov * 1.15) continue;
+      var bx = ox[gi], by = oy[gi];
+
+      // 同一像素的尘埃用同一种颜色，避免五颜六色的噪点
+      var col = Math.random();
+      var CR, CG, CB;
+      if (col < 0.07) { CR = 1.0; CG = 0.42; CB = 0.66; }
+      else if (col < 0.12) { CR = 1.0; CG = 0.86; CB = 0.60; }
+      else { CR = 1.0; CG = 0.968; CB = 0.992; }
+      // 每像素铺 2 颗，单颗亮度按覆盖率反推，避免叠加成白团
+      var TI = 1.55;
+      CR *= TI; CG *= TI; CB *= TI;
+
+      var a0 = Math.random() * TAU;
+      var r0 = Math.pow(Math.random(), 0.6) * Math.max(W, H) * 0.28;
+
+      for (var k = 0; k < perPx; k++) {
+        var tx = (bx + rnd(-0.30, 0.30)) / SS;
+        var ty = (by + rnd(-0.30, 0.30)) / SS;
+        var sx = cx + Math.cos(a0) * r0 * 0.85;
+        var sy = cy + Math.sin(a0) * r0 * 0.55;
+
+        arr[o++] = tx;
+        arr[o++] = ty;
+        arr[o++] = sx;
+        arr[o++] = sy;
+        arr[o++] = Math.random() * 0.85;
+        arr[o++] = Math.random();
+        arr[o++] = CR;
+        arr[o++] = CG;
+        arr[o++] = CB;
+        arr[o++] = (0.38 + Math.random() * 0.12) * (0.60 + 0.40 * cov);
+      }
+    }
+
+    if (!textBuf) textBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, textBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, arr.subarray(0, o), gl.STATIC_DRAW);
+    textCount = o / 10;
+  }
+
+  /* ===================== 雪花 / 指尖星光 ===================== */
+  var snow = [];
+  var sparks = [];
+
+  function initSnow() {
+    snow.length = 0;
+    var sc = clamp(H / 900, 0.8, 1.6);
+    for (var i = 0; i < 12; i++) {
+      snow.push({
+        x: rnd(0, W), y: rnd(-40, H * 0.95),
+        r: rnd(7, 13) * sc, v: rnd(26, 46) * sc,
+        ph: rnd(0, TAU), sw: rnd(0.4, 1.2)
+      });
+    }
+  }
+
+  function updateSnow(dt) {
+    var sc = clamp(H / 900, 0.8, 1.6);
+    for (var i = 0; i < snow.length; i++) {
+      var f = snow[i];
+      f.y += f.v * dt;
+      f.x += Math.sin(f.ph + f.y * 0.01) * f.sw * dt * 22;
+      if (f.y > H + 60) {
+        f.y = -40;
+        f.x = rnd(0, W);
+        f.r = rnd(7, 13) * sc;
+      }
+      if (f.x < -60) f.x = W + 40;
+      if (f.x > W + 60) f.x = -40;
+    }
+  }
+
+  var quadCount = 0;
+
+  function pushQuad(x, y, rx, ry, r, g, b) {
+    if (quadCount >= 4000) return;
+    var cx = (x / W) * 2 - 1;
+    var cy = 1 - (y / H) * 2;
+    var hx = (rx / W) * 2;
+    var hy = (ry / H) * 2;
+    var v = quadVerts;
+    var o = quadCount * 42;
+    // 两个三角形
+    v[o] = cx - hx; v[o + 1] = cy - hy; v[o + 2] = 0; v[o + 3] = 0; v[o + 4] = r; v[o + 5] = g; v[o + 6] = b;
+    v[o + 7] = cx + hx; v[o + 8] = cy - hy; v[o + 9] = 1; v[o + 10] = 0; v[o + 11] = r; v[o + 12] = g; v[o + 13] = b;
+    v[o + 14] = cx - hx; v[o + 15] = cy + hy; v[o + 16] = 0; v[o + 17] = 1; v[o + 18] = r; v[o + 19] = g; v[o + 20] = b;
+    v[o + 21] = cx + hx; v[o + 22] = cy - hy; v[o + 23] = 1; v[o + 24] = 0; v[o + 25] = r; v[o + 26] = g; v[o + 27] = b;
+    v[o + 28] = cx + hx; v[o + 29] = cy + hy; v[o + 30] = 1; v[o + 31] = 1; v[o + 32] = r; v[o + 33] = g; v[o + 34] = b;
+    v[o + 35] = cx - hx; v[o + 36] = cy + hy; v[o + 37] = 0; v[o + 38] = 1; v[o + 39] = r; v[o + 40] = g; v[o + 41] = b;
+    quadCount++;
+  }
+
+  function buildQuads() {
+    quadCount = 0;
+    var i, f;
+    for (i = 0; i < snow.length; i++) {
+      f = snow[i];
+      var a = 0.55 + 0.25 * Math.sin(f.ph + performance.now() * 0.0012);
+      pushQuad(f.x, f.y, f.r, f.r, 0.86 * a, 0.94 * a, 1.0 * a);
+    }
+    for (i = 0; i < sparks.length; i++) {
+      var s = sparks[i];
+      var k = clamp(s.life / 0.55, 0, 1);
+      pushQuad(s.x, s.y, s.r * 1.6, s.r * 1.6, s.cr * k, s.cg * k, s.cb * k);
+    }
+    if (!quadCount) return;
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadBufDyn);
+    gl.bufferData(gl.ARRAY_BUFFER, quadVerts.subarray(0, quadCount * 42), gl.DYNAMIC_DRAW);
+  }
+
+  function addSparks(x, y) {
+    for (var i = 0; i < 18; i++) {
+      var a = Math.random() * TAU;
+      var sp = rnd(40, 240);
+      sparks.push({
+        x: x, y: y,
+        vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 60,
+        life: rnd(0.6, 1.5), max: 1.5, r: rnd(1.5, 4.2),
+        cr: 1.0, cg: rnd(0.55, 0.85), cb: rnd(0.7, 0.95)
+      });
+    }
+    if (sparks.length > 700) sparks.splice(0, sparks.length - 700);
+  }
+
+  function updateSparks(dt) {
+    for (var i = sparks.length - 1; i >= 0; i--) {
+      var s = sparks[i];
+      s.x += s.vx * dt;
+      s.y += s.vy * dt;
+      s.vy += 120 * dt;
+      s.vx *= 0.985;
+      s.vy *= 0.985;
+      s.life -= dt;
+      if (s.life <= 0) sparks.splice(i, 1);
+    }
+  }
+
+  /* ===================== 尺寸 ===================== */
+  function resize() {
+    var rect = canvas.getBoundingClientRect();
+    W = Math.max(280, Math.round(rect.width || window.innerWidth));
+    H = Math.max(280, Math.round(rect.height || window.innerHeight));
+
+    DPR = Math.min(window.devicePixelRatio || 1, 3);
+    // 超高分辨率时适度回收，保证 60fps
+    var maxPx = 3.6e6;
+    if (W * H * DPR * DPR > maxPx) {
+      DPR = Math.max(1, Math.sqrt(maxPx / (W * H)));
+    }
+
+    canvas.width = Math.round(W * DPR);
+    canvas.height = Math.round(H * DPR);
+
+    var sw = canvas.width, sh = canvas.height;
+    disposeTarget(TScene); disposeTarget(TB2); disposeTarget(TB2B);
+
+    TScene = makeTarget(sw, sh, true);
+    // 兜底：若半浮点帧缓冲不完整，退回 8bit
+    gl.bindFramebuffer(gl.FRAMEBUFFER, TScene.fb);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      disposeTarget(TScene);
+      HDR_OK = false;
+      TScene = makeTarget(sw, sh, false);
+    }
+    EXPOSURE = HDR_OK ? 1.15 : 2.35;
+    TB2 = makeTarget(Math.max(2, sw >> 2), Math.max(2, sh >> 2));
+    TB2B = makeTarget(Math.max(2, sw >> 2), Math.max(2, sh >> 2));
+
+    BASE_F = Math.min(H * 0.66, W * 0.95);
+
+    quadVerts = new Float32Array(4000 * 42);
+
+    buildPoints();
+    buildText();
+    initSnow();
+
+    if (DBG) {
+      errBox.style.display = 'block';
+      errBox.textContent = 'W=' + W + ' H=' + H + ' DPR=' + DPR.toFixed(2) +
+        '\nhdr=' + HDR_OK + ' exp=' + EXPOSURE +
+        '\npoints=' + pointCount + ' text=' + textCount +
+        '\nscene=' + TScene.w + 'x' + TScene.h;
+    }
+
+    assembleAt = now() + 0.35;
+  }
+
+  /* ===================== 渲染 ===================== */
+  var EXPOSURE = 1.15;
+  var angle = 0;
+  var nowSec = 0;
+  var assembleAt = 0;
+  var parX = 0, parY = 0, parTX = 0, parTY = 0;
+  var lastTs = 0;
+  var fpsCount = 0, fpsT = 0;
+  var rot = new Float32Array(9);
+
+  function now() { return nowSec; }
+
+  function bindQuad(prog, buf) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    var loc = prog.a.aPos;
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  }
+
+  function fullPass(prog, target, setup) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target ? target.fb : null);
+    gl.viewport(0, 0, target ? target.w : canvas.width, target ? target.h : canvas.height);
+    gl.useProgram(prog);
+    gl.disable(gl.BLEND);
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+    var loc = prog.a.aPos;
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 16, 0);
+    setup(prog);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+  }
+
+  function render(dt) {
+    var ca = Math.cos(angle), sa = Math.sin(angle);
+    var cp = Math.cos(PITCH), sp = Math.sin(PITCH);
+    rot[0] = ca;       rot[1] = -sp * sa;  rot[2] = cp * sa;
+    rot[3] = 0;        rot[4] = cp;        rot[5] = sp;
+    rot[6] = -sa;      rot[7] = -sp * ca;  rot[8] = cp * ca;
+
+    /* ---------- 1. 场景（全分辨率） ---------- */
+    gl.bindFramebuffer(gl.FRAMEBUFFER, TScene.fb);
+    gl.viewport(0, 0, TScene.w, TScene.h);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE);
+
+    // 树 / 地面 / 星点 / 爱心
+    gl.useProgram(progPoint);
+    gl.uniformMatrix3fv(uni(progPoint, 'uRot'), false, rot);
+    gl.uniform1f(uni(progPoint, 'uCamDist'), CAM_DIST);
+    gl.uniform1f(uni(progPoint, 'uCamHeight'), CAM_HEIGHT);
+    gl.uniform1f(uni(progPoint, 'uKx'), 2 * BASE_F / W);
+    gl.uniform1f(uni(progPoint, 'uKy'), 2 * BASE_F / H);
+    gl.uniform1f(uni(progPoint, 'uDpr'), DPR);
+    gl.uniform1f(uni(progPoint, 'uTime'), nowSec);
+    gl.uniform1f(uni(progPoint, 'uCore'), 0.72);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, pointBuf);
+    gl.enableVertexAttribArray(progPoint.a.aPos);
+    gl.vertexAttribPointer(progPoint.a.aPos, 3, gl.FLOAT, false, 32, 0);
+    gl.enableVertexAttribArray(progPoint.a.aColor);
+    gl.vertexAttribPointer(progPoint.a.aColor, 3, gl.FLOAT, false, 32, 12);
+    gl.enableVertexAttribArray(progPoint.a.aSize);
+    gl.vertexAttribPointer(progPoint.a.aSize, 1, gl.FLOAT, false, 32, 24);
+    gl.enableVertexAttribArray(progPoint.a.aPhase);
+    gl.vertexAttribPointer(progPoint.a.aPhase, 1, gl.FLOAT, false, 32, 28);
+    if (!ONLY_TEXT) gl.drawArrays(gl.POINTS, 0, pointCount);
+
+    // 文字光尘
+    if (textCount > 0) {
+      gl.useProgram(progText);
+      gl.uniform1f(uni(progText, 'uTime'), nowSec);
+      gl.uniform1f(uni(progText, 'uAssemble'), assembleAt);
+      gl.uniform1f(uni(progText, 'uW'), W);
+      gl.uniform1f(uni(progText, 'uH'), H);
+      gl.uniform1f(uni(progText, 'uDpr'), DPR);
+      gl.uniform1f(uni(progText, 'uCore'), 0.86);
+      gl.uniform2f(uni(progText, 'uPar'), parX, parY);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, textBuf);
+      gl.enableVertexAttribArray(progText.a.aTarget);
+      gl.vertexAttribPointer(progText.a.aTarget, 2, gl.FLOAT, false, 40, 0);
+      gl.enableVertexAttribArray(progText.a.aStart);
+      gl.vertexAttribPointer(progText.a.aStart, 2, gl.FLOAT, false, 40, 8);
+      gl.enableVertexAttribArray(progText.a.aRand);
+      gl.vertexAttribPointer(progText.a.aRand, 2, gl.FLOAT, false, 40, 16);
+      gl.enableVertexAttribArray(progText.a.aColor);
+      gl.vertexAttribPointer(progText.a.aColor, 3, gl.FLOAT, false, 40, 24);
+      gl.enableVertexAttribArray(progText.a.aSize);
+      gl.vertexAttribPointer(progText.a.aSize, 1, gl.FLOAT, false, 40, 36);
+      gl.drawArrays(gl.POINTS, 0, textCount);
+    }
+
+    // 雪花 / 指尖星光
+    buildQuads();
+    if (quadCount > 0) {
+      gl.useProgram(progQuad);
+      gl.bindBuffer(gl.ARRAY_BUFFER, quadBufDyn);
+      gl.enableVertexAttribArray(progQuad.a.aPos);
+      gl.vertexAttribPointer(progQuad.a.aPos, 2, gl.FLOAT, false, 28, 0);
+      gl.enableVertexAttribArray(progQuad.a.aUv);
+      gl.vertexAttribPointer(progQuad.a.aUv, 2, gl.FLOAT, false, 28, 8);
+      gl.enableVertexAttribArray(progQuad.a.aColor);
+      gl.vertexAttribPointer(progQuad.a.aColor, 3, gl.FLOAT, false, 28, 16);
+      gl.drawArrays(gl.TRIANGLES, 0, quadCount * 6);
+    }
+
+    /* ---------- 2. 泛光（1/4 分辨率单级） ---------- */
+    fullPass(progBright, TB2, function (p) {
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, TScene.tex);
+      gl.uniform1i(uni(p, 'uTex'), 0);
+      gl.uniform1f(uni(p, 'uThresh'), 0.62);
+      gl.uniform1f(uni(p, 'uExp'), EXPOSURE);
+    });
+    fullPass(progBlur, TB2B, function (p) {
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, TB2.tex);
+      gl.uniform1i(uni(p, 'uTex'), 0);
+      gl.uniform2f(uni(p, 'uDir'), 1.6 / TB2.w, 0);
+    });
+    fullPass(progBlur, TB2, function (p) {
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, TB2B.tex);
+      gl.uniform1i(uni(p, 'uTex'), 0);
+      gl.uniform2f(uni(p, 'uDir'), 0, 1.6 / TB2.h);
+    });
+
+    /* ---------- 3. 合成到屏幕 ---------- */
+    fullPass(progComp, null, function (p) {
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, TScene.tex);
+      gl.uniform1i(uni(p, 'uScene'), 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, TB2.tex);
+      gl.uniform1i(uni(p, 'uBloom1'), 1);
+      gl.uniform2f(uni(p, 'uRes'), W, H);
+      gl.uniform1f(uni(p, 'uExp'), EXPOSURE);
+    });
+  }
+
+  /* ===================== 主循环 ===================== */
+  function frame(ts) {
+    if (!lastTs) lastTs = ts;
+    var dt = (ts - lastTs) / 1000;
+    lastTs = ts;
+    if (dt > 0.05) dt = 0.05;
+    if (dt < 0) dt = 0;
+
+    nowSec += dt;
+    angle += 0.27 * dt;
+
+    // 指针视差（让文字像悬浮在空间里）
+    parX += (parTX - parX) * Math.min(1, dt * 4);
+    parY += (parTY - parY) * Math.min(1, dt * 4);
+
+    updateSnow(dt);
+    updateSparks(dt);
+
+    render(dt);
+
+    if (DBG) {
+      fpsCount++;
+      if (nowSec - fpsT > 0.5) {
+        errBox.textContent = 'fps=' + (fpsCount / (nowSec - fpsT)).toFixed(1) +
+          '  points=' + pointCount + '  text=' + textCount +
+          '  ' + TScene.w + 'x' + TScene.h + '  hdr=' + HDR_OK;
+        fpsT = nowSec; fpsCount = 0;
+      }
+    }
+
+    requestAnimationFrame(frame);
+  }
+
+  /* ===================== 事件 ===================== */
+  var resizeTimer = null;
+  window.addEventListener('resize', function () {
+    if (resizeTimer) clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(function () { resize(); lastTs = 0; }, 180);
+  });
+  window.addEventListener('orientationchange', function () {
+    setTimeout(function () { resize(); lastTs = 0; }, 320);
+  });
+
+  function pointerMove(ev) {
+    var p = ev.touches ? ev.touches[0] : ev;
+    if (!p) return;
+    var nx = (p.clientX / W - 0.5) * 2;
+    var ny = (p.clientY / H - 0.5) * 2;
+    parTX = -nx * 9;
+    parTY = -ny * 5;
+  }
+
+  window.addEventListener('pointermove', pointerMove, { passive: true });
+  window.addEventListener('touchmove', pointerMove, { passive: true });
+
+  canvas.addEventListener('pointerdown', function (e) {
+    var rect = canvas.getBoundingClientRect();
+    addSparks(e.clientX - rect.left, e.clientY - rect.top);
+  }, { passive: true });
+
+  document.addEventListener('visibilitychange', function () { lastTs = 0; });
+
+  /* ===================== 启动 ===================== */
+  resize();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
